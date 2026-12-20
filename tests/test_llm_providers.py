@@ -25,7 +25,7 @@ class _FakeCompletions:
 def test_openai_sends_system_prompt_as_first_message(monkeypatch):
     completions = _FakeCompletions()
     fake_client = types.SimpleNamespace(chat=types.SimpleNamespace(completions=completions))
-    monkeypatch.setitem(sys.modules, "openai", types.SimpleNamespace(OpenAI=lambda api_key: fake_client))
+    monkeypatch.setitem(sys.modules, "openai", types.SimpleNamespace(OpenAI=lambda api_key, **kwargs: fake_client))
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
 
     answer, in_tok, out_tok, _ = OpenAIProvider().generate_answer("Q?", "ctx", "SYSTEM RULES")

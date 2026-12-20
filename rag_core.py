@@ -63,6 +63,10 @@ logger = logging.getLogger("rbac-rag")
 _DEFAULT_THRESHOLD = "0.70" if os.getenv("LLM_PROVIDER", "").lower() == "gemini" else "0.35"
 SIMILARITY_THRESHOLD = float(os.getenv("SIMILARITY_THRESHOLD", _DEFAULT_THRESHOLD))
 
+# Longest question accepted by any entry point (API, Streamlit, workflow). Every question is embedded
+# and sent to a paid model, so an unbounded one is an unbounded bill (handbook 4.2).
+MAX_QUESTION_CHARS = int(os.getenv("MAX_QUESTION_CHARS", "1000"))
+
 # Module-level "singletons" shared by everything in this process. Streamlit and FastAPI each import
 # this module in their OWN process, so each process has its own copy (they do not share memory).
 _vector_store: List[Document] = []   # every indexed Document, each carrying its .embedding

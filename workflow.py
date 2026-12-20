@@ -16,8 +16,7 @@ from datetime import datetime, timezone
 from typing import List, Literal, Optional
 from pydantic import BaseModel
 
-from llm_provider import get_provider
-from rag_core import generate_grounded_answer_with_usage, search_authorized_docs
+from rag_core import MAX_QUESTION_CHARS, _get_llm, generate_grounded_answer_with_usage, search_authorized_docs
 
 
 class TriageResult(BaseModel):
@@ -54,7 +53,9 @@ def triage_query(question: str, model_id: Optional[str] = None) -> TriageResult:
             return TriageResult(intent="prompt_injection", reasoning="Mock: Detected injection keywords")
         return TriageResult(intent="knowledge_query", reasoning="Mock mode: Assuming valid workplace query")
 
-    llm = get_provider()
+    # Reuse the one shared provider (rag_core caches it) instead of building a new boto3/Gemini
+    # client per question. This also honours rag_core.set_llm(), so tests can inject a fake.
+    llm = _get_llm()
 
     # LIVE MODE: use the LLM itself as the classifier. This costs one EXTRA model call per
     # question, on top of the answer call, so it adds latency and (on rate-limited free tiers)
@@ -110,6 +111,8 @@ def run_enterprise_workflow(
     # NOTE the argument order: question FIRST, role second. Swapping them does not raise an error
     # (both are strings); it silently logs the role as the question and the question as the role.
     start = time.perf_counter()
+    if len(question) > MAX_QUESTION_CHARS:
+        raise ValueError(f"Question is {len(question)} characters; the limit is {MAX_QUESTION_CHARS}.")
 
     # STEP 1 - TRIAGE. Cheapest and earliest check, so attacks and chatter never reach retrieval.
     triage = triage_query(question, model_id=model_id)

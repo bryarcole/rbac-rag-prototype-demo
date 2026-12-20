@@ -29,6 +29,10 @@ from abc import ABC, abstractmethod
 
 logger = logging.getLogger(__name__)
 
+# Upper bound, in seconds, on any single provider call. Without one, a hung upstream blocks the
+# request (and a Streamlit session) indefinitely; the OpenAI SDK's own default is 10 minutes.
+LLM_TIMEOUT_SECONDS = float(os.getenv("LLM_TIMEOUT_SECONDS", "30"))
+
 
 class LLMProvider(ABC):
     """
@@ -146,7 +150,17 @@ class BedrockProvider(LLMProvider):
             # |    credentials. It "succeeds" even with a blocked account. Failures (AccessDenied,
             # |    ValidationException) only appear on the first real API call.
             # +---------------------------------------------------------------------------------
-            self.bedrock = boto3.client("bedrock-runtime", region_name=self.region)
+            from botocore.config import Config
+
+            self.bedrock = boto3.client(
+                "bedrock-runtime",
+                region_name=self.region,
+                config=Config(
+                    connect_timeout=LLM_TIMEOUT_SECONDS,
+                    read_timeout=LLM_TIMEOUT_SECONDS,
+                    retries={"mode": "standard", "max_attempts": 3},
+                ),
+            )
             logger.info(f"✅ Bedrock provider initialized (region: {self.region})")
         except Exception as e:
             logger.error(f"❌ Failed to initialize Bedrock: {e}")
@@ -284,7 +298,11 @@ class GeminiProvider(LLMProvider):
         """Get embedding from Gemini."""
         import google.generativeai as genai
 
-        result = _retry_on_rate_limit(lambda: genai.embed_content(model=self.embed_model, content=text))
+        result = _retry_on_rate_limit(
+            lambda: genai.embed_content(
+                model=self.embed_model, content=text, request_options={"timeout": LLM_TIMEOUT_SECONDS}
+            )
+        )
         return result["embedding"]
 
     def generate_answer(
@@ -303,7 +321,9 @@ class GeminiProvider(LLMProvider):
         )
 
         user_message = f"Context:\n{context}\n\nQuestion: {question}"
-        response = _retry_on_rate_limit(lambda: model.generate_content(user_message))
+        response = _retry_on_rate_limit(
+            lambda: model.generate_content(user_message, request_options={"timeout": LLM_TIMEOUT_SECONDS})
+        )
         answer = response.text
 
         # Gemini doesn't expose token counts in free tier, estimate based on text length
@@ -328,7 +348,7 @@ class OpenAIProvider(LLMProvider):
         if not api_key:
             raise ValueError("OPENAI_API_KEY environment variable not set")
 
-        self.client = OpenAI(api_key=api_key)
+        self.client = OpenAI(api_key=api_key, timeout=LLM_TIMEOUT_SECONDS)
         self.embed_model = "text-embedding-3-small"
         self.chat_model = "gpt-4o-mini"
         self.input_cost_per_1m = float(os.getenv("OPENAI_INPUT_COST_PER_1M", "0.02"))

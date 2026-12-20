@@ -1,0 +1,22 @@
+# Keep secrets, history and local artifacts out of the build context. The Dockerfile copies files
+# explicitly, but this protects against a future `COPY . .` baking .env into a pushed image.
+.env
+.env.*
+.git
+.github
+.venv
+venv
+__pycache__
+*.pyc
+.pytest_cache
+.deepeval
+audit_logs.jsonl
+eval_report.md
+reports
+playwright
+node_modules
+tests
+docs
+.claude
+.agents
+.devcontainer

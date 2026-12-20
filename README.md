@@ -119,7 +119,7 @@ Because `0.20` was too permissive, vector search retrieved `DOC-ALL-01` (PTO Pol
 | `docs_extra_a.py` … `docs_extra_d.py` | The 200 added documents and their scenarios, by department |
 | `rag_core.py` | Retrieval and answer generation with no FastAPI dependency, so Streamlit can import it; lazily builds the vector store and LLM provider |
 | `build_embeddings.py` | Precomputes document embeddings into `embeddings/<provider>.npz` |
-| `rag_app.py` | FastAPI app: `/query`, `/health`, `/samples`, `/debug/vector-store`, and the HTML test UI at `/` |
+| `rag_app.py` | FastAPI app: `/query`, `/health`, `/samples`, and the HTML test UI at `/` |
 | `workflow.py` | Triage → RBAC retrieval → grounded answer → audit record |
 | `streamlit_app.py` | Streamlit UI |
 

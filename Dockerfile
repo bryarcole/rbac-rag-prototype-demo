@@ -25,10 +25,20 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
+# Run as an unprivileged user so a compromised process has less reach inside (and out of) the
+# container. The app only reads its files, so root ownership of them is fine.
+RUN useradd --system --no-create-home --uid 10001 appuser
+
 COPY rag_app.py rag_core.py llm_provider.py workflow.py documents.py docs_extra_*.py streamlit_app.py ./
 COPY embeddings/ ./embeddings/
 COPY static/ ./static/
 
+USER appuser
+
 EXPOSE 8080
+
+# Lets Docker / ECS mark the container unhealthy. /health is cheap and makes no model call.
+HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
+    CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=2).status == 200 else 1)"
 
 CMD ["uvicorn", "rag_app:app", "--host", "0.0.0.0", "--port", "8080"]
