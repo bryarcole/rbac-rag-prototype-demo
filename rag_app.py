@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import List, Optional
 
@@ -21,9 +22,16 @@ from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
-from llm_provider import get_provider
+from llm_provider import ProviderResponseError, get_provider
 from documents import Document, SEED_DOCUMENTS, SAMPLE_QUESTIONS
-from rag_core import generate_grounded_answer_with_usage, index_documents, search_authorized_docs, set_vector_store, set_llm, get_embedding
+from rag_core import (
+    MAX_QUESTION_CHARS,
+    generate_grounded_answer_with_usage,
+    index_documents,
+    search_authorized_docs,
+    set_llm,
+    set_vector_store,
+)
 
 # ---------------------------------------------------------------------------
 # 1. CONFIGURATION & LOGGING
@@ -43,38 +51,44 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(
 logger = logging.getLogger("rbac-rag")
 
 LLM_PROVIDER = os.getenv("LLM_PROVIDER", "bedrock").lower()
-# NOTE: AWS_REGION is read here but NOT used anywhere in this file. BedrockProvider reads its own
-# AWS_REGION (default us-east-2). The two defaults disagree (us-east-1 here), so only set the env var.
-AWS_REGION = os.getenv("AWS_REGION", "us-east-1")
 
-# Initialize the LLM provider (skip in mock mode)
+# Initialize the LLM provider (skipped in mock mode).
+#
+# FAIL FAST, NOT SILENTLY: if a live provider cannot be created (missing key, bad config), startup
+# stops with an error. An earlier version logged a warning and quietly switched to mock mode, so a
+# broken live deployment looked like a healthy demo that just answered poorly (handbook 2.3 error
+# masking). Mock mode now happens only when SKIP_INDEXING=1 is set on purpose.
 if os.getenv("SKIP_INDEXING") == "1":
     llm = None
-    logger.info("✅ Mock mode: skipping LLM provider initialization")
+    logger.info("Mock mode: skipping LLM provider initialization")
 else:
     try:
         llm = get_provider()
-        logger.info(f"✅ Using LLM provider: {LLM_PROVIDER}")
     except Exception as e:
-        # WARNING - SILENT FALLBACK: if the provider cannot be created (missing key, bad config),
-        # the app does NOT stop. It quietly flips to mock mode, so a broken live deployment can
-        # look like a working demo that just answers poorly. Check this log line first when a
-        # "live" deployment behaves like keyword search.
-        logger.warning(f"⚠️ Failed to initialize LLM provider: {e}. Running in mock mode.")
-        llm = None
-        os.environ["SKIP_INDEXING"] = "1"
+        raise RuntimeError(
+            f"Could not initialize LLM provider '{LLM_PROVIDER}': {e}. "
+            "Fix the configuration, or set SKIP_INDEXING=1 to run in mock mode."
+        ) from e
+    logger.info("Using LLM provider: %s", LLM_PROVIDER)
 
 # Set LLM for rag_core module
 set_llm(llm)
 
-# UNUSED here: the threshold that is actually applied lives in rag_core.py (which also picks a
-# higher default for Gemini). This copy is a leftover and changing it has no effect.
-# Similarity floor (0.0 to 1.0). Below this score we abstain rather than hallucinate.
-SIMILARITY_THRESHOLD = float(os.getenv("SIMILARITY_THRESHOLD", "0.35"))
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    # Runs once when uvicorn starts, BEFORE the first request (replaces the deprecated
+    # @app.on_event("startup")).
+    index_seed_documents()
+    yield
+
+
 app = FastAPI(
     title="Permission-Aware Enterprise RAG",
     description=f"Multi-provider RBAC RAG system (using {LLM_PROVIDER})",
-    version="3.0.0"
+    version="3.0.0",
+    lifespan=lifespan,
 )
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -87,7 +101,11 @@ STATIC_DIR = Path(__file__).parent / "static"
 # so malformed input never reaches the business logic. (Playwright's api-schema tests check this.)
 class QueryRequest(BaseModel):
     # min_length=3 -> a 1-2 character question is rejected with HTTP 422 (Unprocessable Content).
-    question: str = Field(..., min_length=3, description="The user's natural language question.")
+    # max_length caps the size of every paid LLM/embedding call: without it one request can send an
+    # arbitrarily large prompt (handbook 4.2 unbounded input).
+    question: str = Field(
+        ..., min_length=3, max_length=MAX_QUESTION_CHARS, description="The user's natural language question."
+    )
     # How many documents to retrieve (1-10). More = more context but more input tokens = more cost.
     top_k: int = Field(default=3, ge=1, le=10)
 
@@ -120,7 +138,6 @@ VECTOR_STORE: List[Document] = []
 # ---------------------------------------------------------------------------
 # 4. LIFECYCLE & API ENDPOINTS
 # ---------------------------------------------------------------------------
-@app.on_event("startup")
 def index_seed_documents():
     """Embeds the seed documents once when the server boots."""
     # Runs once when uvicorn starts, BEFORE the first request. Documents get their embeddings from
@@ -154,10 +171,12 @@ def health_check():
     # | WHY: This is how "high availability" and self-healing work in practice (ALB target group
     # |    health checks, App Runner health check, ECS task health). Keep it cheap and fast: do
     # |    NOT call Bedrock from a health check or every probe costs money.
-    # | CAVEAT: "provider" below only echoes the LLM_PROVIDER env var. It does NOT prove the
-    # |    provider works, and it says "bedrock" even in mock mode.
+    # | NOTE: "mode" reports whether this process is in mock or live mode, so a deployment that was
+    # |    meant to be live cannot silently pass as a healthy mock one. It still does not prove the
+    # |    provider is reachable (that would cost a model call per probe).
     # +-------------------------------------------------------------------------------------------
-    return {"status": "ok", "indexed_docs": len(VECTOR_STORE), "provider": LLM_PROVIDER}
+    mode = "mock" if os.getenv("SKIP_INDEXING") == "1" else "live"
+    return {"status": "ok", "indexed_docs": len(VECTOR_STORE), "provider": LLM_PROVIDER, "mode": mode}
 
 
 @app.get("/samples")
@@ -166,25 +185,6 @@ def sample_questions():
         {"category": cat, "label": label, "role": role, "question": q}
         for cat, label, role, q, _ in SAMPLE_QUESTIONS
     ]
-
-
-@app.get("/debug/vector-store")
-def debug_vector_store():
-    """Debug endpoint to check what's in VECTOR_STORE"""
-    # SECURITY NOTE: this endpoint has no authentication and lists every document id, title and
-    # allowed role. Fine for a local demo; remove it or protect it before any real deployment.
-    return {
-        "total_docs": len(VECTOR_STORE),
-        "docs": [
-            {
-                "doc_id": doc.doc_id,
-                "title": doc.title,
-                "has_embedding": doc.embedding is not None,
-                "allowed_roles": doc.allowed_roles,
-            }
-            for doc in VECTOR_STORE
-        ]
-    }
 
 
 @app.post("/query", response_model=QueryResponse)
@@ -222,7 +222,9 @@ def query_knowledge_base(
 
     # Structured "AUDIT |" lines make this log searchable (CloudWatch Logs Insights can filter on
     # them, and a metric filter could turn "result=BLOCKED" into a CloudWatch metric + alarm).
-    logger.info("AUDIT | role=%s | question=%r", role, req.question)
+    # The question text is deliberately NOT logged: it is free-form user input that can contain PII
+    # or secrets (handbook 2.7.1). Log its length; the structured audit record is the place for content.
+    logger.info("AUDIT | role=%s | question_chars=%d", role, len(req.question))
 
     # STEP 1+2: RBAC filter, then similarity search (see rag_core.search_authorized_docs).
     matches = search_authorized_docs(req.question, user_role=role, top_k=req.top_k)
@@ -249,7 +251,12 @@ def query_knowledge_base(
         )
 
     # STEP 4: documents were found, so ask the LLM to write a grounded answer from them.
-    answer, in_tok, out_tok, cost_usd = generate_grounded_answer_with_usage(req.question, matches)
+    try:
+        answer, in_tok, out_tok, cost_usd = generate_grounded_answer_with_usage(req.question, matches)
+    except ProviderResponseError:
+        # The upstream model replied with nothing usable: report a gateway-style error instead of a 500.
+        logger.warning("AUDIT | role=%s | result=NO_MODEL_OUTPUT", role, exc_info=True)
+        raise HTTPException(status_code=502, detail="The language model returned no usable answer. Try again.")
     latency_ms = int((time.perf_counter() - start) * 1000)
 
     # Citations tell the user (and the eval tests) exactly which documents the answer came from.

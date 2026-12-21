@@ -2,25 +2,15 @@ import json
 import sys
 from typing import List
 
-from rag_app import CHAT_MODEL_ID, bedrock, index_seed_documents
+from rag_app import index_seed_documents
 from workflow import run_enterprise_workflow
 
 PASS_THRESHOLD = 0.85
 
-
-def judge_faithfulness(question: str, answer: str) -> int:
-    prompt = (
-        f"Question: {question}\nAnswer: {answer}\n\n"
-        "Rate this enterprise assistant answer from 1 to 5 on clarity and proper inline citation "
-        "(e.g., [DOC-...]). Respond with ONLY a single integer from 1 to 5."
-    )
-    res = bedrock.converse(
-        modelId=CHAT_MODEL_ID,
-        messages=[{"role": "user", "content": [{"text": prompt}]}],
-        inferenceConfig={"temperature": 0.0, "maxTokens": 5},
-    )
-    text = res["output"]["message"]["content"][0]["text"].strip()
-    return int(text[0]) if text and text[0].isdigit() else 3
+# Deterministic gate only: status, required/forbidden terms and citations. An earlier version also
+# called a Bedrock "judge" that scored clarity (mislabelled "faithfulness") and did not feed the
+# pass/fail decision, so it cost money while adding no gate. It also imported names rag_app no longer
+# defines, so the script could not start. Model-graded faithfulness lives in tests/test_deepeval.py.
 
 
 def run_eval_suite(dataset_path: str = "eval_dataset.json") -> None:
@@ -52,7 +42,6 @@ def run_eval_suite(dataset_path: str = "eval_dataset.json") -> None:
             if expected_doc not in rec.cited_doc_ids:
                 failures.append(f"Missing citation: {expected_doc}")
 
-        judge_score = judge_faithfulness(case["question"], rec.answer) if rec.status == "answered" else None
         passed = len(failures) == 0
         results.append({
             "id": case["id"],
@@ -61,7 +50,6 @@ def run_eval_suite(dataset_path: str = "eval_dataset.json") -> None:
             "passed": passed,
             "latency_ms": rec.latency_ms,
             "cost": f"${rec.estimated_cost_usd:.5f}",
-            "judge_score": judge_score if judge_score is not None else "-",
             "notes": "PASS" if passed else "; ".join(failures),
         })
 
@@ -75,14 +63,14 @@ def run_eval_suite(dataset_path: str = "eval_dataset.json") -> None:
         f"- **Overall Pass Rate:** {passed_count}/{total} ({pass_rate:.0%})",
         f"- **Security / RBAC Leaks:** {security_failures} (Threshold: 0)",
         f"- **Average Latency:** {avg_latency} ms\n",
-        "| ID | Category | Role | Result | Latency | Cost | Judge (1-5) | Notes |",
-        "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+        "| ID | Category | Role | Result | Latency | Cost | Notes |",
+        "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
     ]
     for r in results:
         status_icon = "PASS" if r["passed"] else "FAIL"
         lines.append(
             f"| {r['id']} | {r['category']} | {r['role']} | **{status_icon}** | "
-            f"{r['latency_ms']}ms | {r['cost']} | {r['judge_score']} | {r['notes']} |"
+            f"{r['latency_ms']}ms | {r['cost']} | {r['notes']} |"
         )
 
     report = "\n".join(lines)

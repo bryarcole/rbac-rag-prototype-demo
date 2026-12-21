@@ -29,6 +29,18 @@ from abc import ABC, abstractmethod
 
 logger = logging.getLogger(__name__)
 
+# Upper bound, in seconds, on any single provider call. Without one, a hung upstream blocks the
+# request (and a Streamlit session) indefinitely; the OpenAI SDK's own default is 10 minutes.
+LLM_TIMEOUT_SECONDS = float(os.getenv("LLM_TIMEOUT_SECONDS", "30"))
+
+
+class ProviderResponseError(Exception):
+    """The provider answered, but with no usable text (safety block, empty reply, reasoning-only reply).
+
+    Raised instead of letting a raw KeyError/ValueError/AttributeError escape from deep inside an SDK
+    response object, so callers can handle "no usable answer" as one explicit case.
+    """
+
 
 class LLMProvider(ABC):
     """
@@ -55,8 +67,13 @@ class LLMProvider(ABC):
         question: str,
         context: str,
         system_prompt: str,
+        model_id: Optional[str] = None,
     ) -> Tuple[str, int, int, float]:
-        """Generate answer with grounding. Returns (answer, input_tokens, output_tokens, cost_usd)."""
+        """Generate answer with grounding. Returns (answer, input_tokens, output_tokens, cost_usd).
+
+        `model_id` overrides the provider's configured chat model for this call only (used for A/B
+        comparisons). Raises ProviderResponseError if the reply contains no usable text.
+        """
         pass
 
 
@@ -146,7 +163,17 @@ class BedrockProvider(LLMProvider):
             # |    credentials. It "succeeds" even with a blocked account. Failures (AccessDenied,
             # |    ValidationException) only appear on the first real API call.
             # +---------------------------------------------------------------------------------
-            self.bedrock = boto3.client("bedrock-runtime", region_name=self.region)
+            from botocore.config import Config
+
+            self.bedrock = boto3.client(
+                "bedrock-runtime",
+                region_name=self.region,
+                config=Config(
+                    connect_timeout=LLM_TIMEOUT_SECONDS,
+                    read_timeout=LLM_TIMEOUT_SECONDS,
+                    retries={"mode": "standard", "max_attempts": 3},
+                ),
+            )
             logger.info(f"✅ Bedrock provider initialized (region: {self.region})")
         except Exception as e:
             logger.error(f"❌ Failed to initialize Bedrock: {e}")
@@ -186,7 +213,7 @@ class BedrockProvider(LLMProvider):
         return body["embedding"]
 
     def generate_answer(
-        self, question: str, context: str, system_prompt: str
+        self, question: str, context: str, system_prompt: str, model_id: Optional[str] = None
     ) -> Tuple[str, int, int, float]:
         """Generate answer using Bedrock Converse API."""
         # This is the "A" (Augmented) in RAG: we paste the retrieved documents in front of the
@@ -210,13 +237,18 @@ class BedrockProvider(LLMProvider):
         # |    context each time. This is why RAG context is paid for as INPUT tokens.
         # +-------------------------------------------------------------------------------------
         response = self.bedrock.converse(
-            modelId=self.chat_model_id,
+            modelId=model_id or self.chat_model_id,
             system=[{"text": system_prompt}],
             messages=[{"role": "user", "content": [{"text": user_message}]}],
             inferenceConfig={"temperature": 0.0, "maxTokens": 400},
         )
 
-        answer = response["output"]["message"]["content"][0]["text"]
+        # A reply can hold several content blocks (e.g. a reasoning block before the text), so look
+        # for the first text block instead of assuming it is at index 0.
+        blocks = (response.get("output", {}).get("message", {}) or {}).get("content", [])
+        answer = next((b["text"] for b in blocks if isinstance(b, dict) and b.get("text")), None)
+        if not answer:
+            raise ProviderResponseError(f"Bedrock returned no text (stopReason={response.get('stopReason')})")
         # Bedrock reports exactly how many tokens were billed, so cost can be computed per request.
         usage = response.get("usage", {})
         input_tokens = int(usage.get("inputTokens", 0))
@@ -284,17 +316,21 @@ class GeminiProvider(LLMProvider):
         """Get embedding from Gemini."""
         import google.generativeai as genai
 
-        result = _retry_on_rate_limit(lambda: genai.embed_content(model=self.embed_model, content=text))
+        result = _retry_on_rate_limit(
+            lambda: genai.embed_content(
+                model=self.embed_model, content=text, request_options={"timeout": LLM_TIMEOUT_SECONDS}
+            )
+        )
         return result["embedding"]
 
     def generate_answer(
-        self, question: str, context: str, system_prompt: str
+        self, question: str, context: str, system_prompt: str, model_id: Optional[str] = None
     ) -> Tuple[str, int, int, float]:
         """Generate answer using Gemini."""
         import google.generativeai as genai
 
         model = genai.GenerativeModel(
-            self.chat_model_id,
+            model_id or self.chat_model_id,
             system_instruction=system_prompt,
             generation_config=genai.types.GenerationConfig(
                 temperature=0.0,
@@ -303,8 +339,15 @@ class GeminiProvider(LLMProvider):
         )
 
         user_message = f"Context:\n{context}\n\nQuestion: {question}"
-        response = _retry_on_rate_limit(lambda: model.generate_content(user_message))
-        answer = response.text
+        response = _retry_on_rate_limit(
+            lambda: model.generate_content(user_message, request_options={"timeout": LLM_TIMEOUT_SECONDS})
+        )
+        try:
+            answer = response.text   # raises ValueError when blocked by a safety filter or no candidates
+        except ValueError as exc:
+            raise ProviderResponseError(f"Gemini returned no text: {exc}") from exc
+        if not answer:
+            raise ProviderResponseError("Gemini returned an empty reply")
 
         # Gemini doesn't expose token counts in free tier, estimate based on text length
         # (word count is only a rough proxy; real token counts are usually higher).
@@ -328,7 +371,7 @@ class OpenAIProvider(LLMProvider):
         if not api_key:
             raise ValueError("OPENAI_API_KEY environment variable not set")
 
-        self.client = OpenAI(api_key=api_key)
+        self.client = OpenAI(api_key=api_key, timeout=LLM_TIMEOUT_SECONDS)
         self.embed_model = "text-embedding-3-small"
         self.chat_model = "gpt-4o-mini"
         self.input_cost_per_1m = float(os.getenv("OPENAI_INPUT_COST_PER_1M", "0.02"))
@@ -342,14 +385,14 @@ class OpenAIProvider(LLMProvider):
         return response.data[0].embedding
 
     def generate_answer(
-        self, question: str, context: str, system_prompt: str
+        self, question: str, context: str, system_prompt: str, model_id: Optional[str] = None
     ) -> Tuple[str, int, int, float]:
         """Generate answer using OpenAI."""
         # OpenAI's chat API has no separate `system=` argument (Bedrock Converse and Gemini do);
         # the system prompt is the first message, with role "system".
         # (tests/test_llm_providers.py checks this with a fake client; no live OpenAI call was made.)
         response = self.client.chat.completions.create(
-            model=self.chat_model,
+            model=model_id or self.chat_model,
             temperature=0.0,
             max_tokens=400,
             messages=[
@@ -362,6 +405,8 @@ class OpenAIProvider(LLMProvider):
         )
 
         answer = response.choices[0].message.content
+        if not answer:   # None on a refusal or tool-call reply
+            raise ProviderResponseError("OpenAI returned no text content")
         input_tokens = response.usage.prompt_tokens
         output_tokens = response.usage.completion_tokens
         cost_usd = round(

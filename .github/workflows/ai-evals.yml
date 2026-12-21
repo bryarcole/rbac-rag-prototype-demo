@@ -1,6 +1,12 @@
 name: AI Quality, Security & E2E Gate
 on: [push, pull_request]
 
+# Least privilege for the default GITHUB_TOKEN: these jobs only need to read the repo. Third-party
+# actions are pinned to full commit SHAs (a mutable tag like @v4 can be re-pointed at malicious code
+# in a job that holds cloud secrets).
+permissions:
+  contents: read
+
 jobs:
   # -------------------------------------------------------------------------
   # JOB 0: Offline mock-mode tests (no AWS, no cost). Runs on 3.11 and 3.13
@@ -13,8 +19,8 @@ jobs:
       matrix:
         python-version: ["3.11", "3.13"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: ${{ matrix.python-version }}
       - run: pip install -r requirements-dev.txt
@@ -29,8 +35,8 @@ jobs:
   deepeval-and-unit-tests:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.11"
       - run: pip install -r requirements-eval.txt
@@ -47,7 +53,7 @@ jobs:
           pytest -v tests/test_rbac_unit.py tests/test_deepeval.py             --html=reports/deepeval-report.html --self-contained-html
       - name: Upload DeepEval HTML Report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: deepeval-html-report
           path: reports/deepeval-report.html
@@ -58,11 +64,11 @@ jobs:
   promptfoo-redteam:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.11"
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "20"
       - run: pip install -r requirements.txt
@@ -73,10 +79,10 @@ jobs:
           AWS_REGION: us-east-1
         run: |
           mkdir -p reports
-          npx --yes promptfoo@latest eval --no-cache --output reports/promptfoo-report.html
+          npx --yes promptfoo@0.128.0 eval --no-cache --output reports/promptfoo-report.html
       - name: Upload Promptfoo HTML Report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: promptfoo-html-report
           path: reports/promptfoo-report.html
@@ -87,11 +93,11 @@ jobs:
   playwright-e2e:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.11"
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "20"
       - run: pip install -r requirements.txt
@@ -103,11 +109,12 @@ jobs:
       - name: Boot FastAPI (Mock Mode) & Run Deterministic UI + API Tests
         run: |
           SKIP_INDEXING=1 uvicorn rag_app:app --host 127.0.0.1 --port 8000 &
-          sleep 3
+          # Wait for the server to report healthy instead of sleeping a fixed time.
+          curl --retry 30 --retry-delay 1 --retry-connrefused --fail -s http://127.0.0.1:8000/health
           cd playwright && npm run test:mocked
       - name: Upload Playwright HTML Report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: playwright-html-report
           path: playwright/playwright-report/

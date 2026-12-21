@@ -134,7 +134,12 @@
 
         if (!res.ok) {
           const errBody = await res.json().catch(() => ({ detail: "Unexpected server error" }));
-          throw new Error(`Request failed (${res.status}): ${errBody.detail || res.statusText}`);
+          // FastAPI returns `detail` as a string for HTTP errors but as an ARRAY of {msg, loc, ...}
+          // objects for 422 validation errors; flatten it so the banner is readable.
+          const detail = Array.isArray(errBody.detail)
+            ? errBody.detail.map((d) => d.msg).join("; ")
+            : errBody.detail;
+          throw new Error(`Request failed (${res.status}): ${detail || res.statusText}`);
         }
 
         const data = await res.json();

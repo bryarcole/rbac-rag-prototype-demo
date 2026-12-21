@@ -1,17 +1,26 @@
 # Deployment Guide - Permission-Aware Enterprise RAG
 
-## Current Status ✅
+## Current Status: demo / prototype, NOT production-ready
 
-Both the **FastAPI backend** and **Streamlit frontend** are now running and ready for deployment!
+This is a working prototype of pre-retrieval RBAC, not a deployable service. Read
+[`docs/HANDBOOK-REVIEW.md`](docs/HANDBOOK-REVIEW.md) before exposing it to anyone. The main blockers:
 
-### Live Services
-- **FastAPI Backend**: http://127.0.0.1:8000  
-  - Health check: `/health`  
-  - Query endpoint: `POST /query` (requires `X-User-Role` header)  
-  
-- **Streamlit Frontend**: http://127.0.0.1:8501  
-  - Interactive UI with role selector  
-  - Real-time query demonstration  
+- **No real authentication.** The caller's role comes from an `X-User-Role` header (API) or a
+  dropdown (Streamlit). Anyone can claim `executive`. Put a verified identity (e.g. Cognito /
+  IAM Identity Center JWT) in front of it and derive the role from verified claims.
+- **No rate limiting** on `/query`, which makes paid model calls.
+- **Audit log is a local file** (`audit_logs.jsonl`), which is ephemeral in containers and contains
+  confidential document text.
+
+### Services (when started locally)
+- **FastAPI Backend**: http://127.0.0.1:8000
+  - Health check: `GET /health` (reports `"mode": "mock"` or `"live"`)
+  - Query endpoint: `POST /query` (requires `X-User-Role` header)
+- **Streamlit Frontend**: http://127.0.0.1:8501
+
+**Startup is fail-fast.** If a live provider cannot be created (missing key, bad config) the API
+exits with an error instead of falling back to mock mode. Set `SKIP_INDEXING=1` to run mock mode on
+purpose, and check `"mode"` in `/health` after deploying.
 
 ---
 
@@ -164,7 +173,7 @@ OPENAI_API_KEY  # (for Promptfoo Claude comparison)
 ## 🔐 Security Notes
 
 1. **Never commit AWS credentials** — use IAM roles in production
-2. **RBAC is enforced at the query layer** — users can only see documents for their role
+2. **RBAC is enforced at the query layer, but the role itself is caller-supplied** — pre-retrieval filtering is sound; identity is not verified yet
 3. **SIMILARITY_THRESHOLD** prevents hallucination by blocking weak matches (default: 0.35)
 4. **Temperature locked to 0.0** — no creative generation, grounded answers only
 5. **Audit logging** — every query logged with user, role, cited documents, and cost
@@ -219,5 +228,5 @@ See [`docs/ADR-001-pre-retrieval-rbac.md`](docs/ADR-001-pre-retrieval-rbac.md) f
 
 ---
 
-**Last Updated:** 2026-11-23  
-**Status:** ✅ Ready for Production Deployment
+**Last Updated:** 2026-12-20  
+**Status:** Prototype. See the blockers at the top of this file.

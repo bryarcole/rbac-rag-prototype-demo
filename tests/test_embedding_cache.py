@@ -72,3 +72,18 @@ def test_cache_built_with_other_model_is_ignored(live_mode):
     rag_core.index_documents(fresh)
 
     assert len(live_mode) == 2
+
+
+def test_partial_save_is_resumable_and_leaves_no_temp_file(live_mode, tmp_path):
+    """An interrupted build_embeddings run saves what it has; the rerun only embeds the rest."""
+    docs = [d.model_copy(deep=True) for d in SEED_DOCUMENTS[:4]]
+    for d in docs[:2]:
+        d.embedding = [0.1, 0.2]
+    done = [d for d in docs if d.embedding is not None]
+
+    path = rag_core.save_embedding_cache("fake", "fake-embed-v1", done)
+
+    assert path.exists() and [p.name for p in tmp_path.iterdir()] == ["fake.npz"]   # no stray .tmp.npz
+    fresh = [d.model_copy(deep=True) for d in SEED_DOCUMENTS[:4]]
+    rag_core.index_documents(fresh)
+    assert len(live_mode) == 2   # only the two documents missing from the partial cache were embedded

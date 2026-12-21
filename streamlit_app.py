@@ -8,9 +8,25 @@ HOW STREAMLIT WORKS (the one idea you need to read this file):
     callbacks run FIRST, before the script is re-run, which is how a sample button can change the
     role and question and have the page re-render already showing the answer.
 """
+import logging
+import os
+
 import streamlit as st
+
+# Streamlit does not read .env on its own. Load it BEFORE importing rag_core/workflow, because
+# rag_core picks its similarity threshold from LLM_PROVIDER at import time. override=False (the
+# default) means variables already exported in the shell win, e.g. `SKIP_INDEXING=1 streamlit run ...`.
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass  # optional: without python-dotenv, set the variables in the shell instead
+
 from documents import SEED_DOCUMENTS, SCENARIOS, SAMPLE_QUESTIONS
+from rag_core import MAX_QUESTION_CHARS
 from workflow import run_enterprise_workflow
+
+logger = logging.getLogger("rbac-rag")
 
 st.set_page_config(page_title="Permission-Aware Enterprise RAG", page_icon="🛡️", layout="wide")
 
@@ -41,6 +57,12 @@ with st.sidebar:
     # would come from a verified login (e.g. Amazon Cognito / IAM Identity Center), never from a
     # control the user can change. [AWS EXAM: authentication = prove who you are; authorization =
     # what you may do. Never authorize from a value the caller supplies.]
+    # Which backend answers questions. Mock mode (SKIP_INDEXING=1) needs no keys; otherwise every
+    # question makes real, billed calls to the provider named by LLM_PROVIDER.
+    if os.getenv("SKIP_INDEXING") == "1":
+        st.info("🧪 **Mock mode**: keyword search, canned answers, no API calls.")
+    else:
+        st.info(f"☁️ **Live mode**: `{os.getenv('LLM_PROVIDER', 'bedrock').lower()}` (calls are billed).")
     st.header("🔐 Simulated Identity")
     selected_role = st.selectbox("Active User Role", ROLES, key="role")
     st.divider()
@@ -78,7 +100,7 @@ for category, tab in zip(categories, st.tabs(categories)):
                 on_click=use_sample,
                 args=(role, question),
                 help=f"As {role}: {question}",
-                use_container_width=True,
+                width="stretch",
             )
 
 # Each SCENARIO is (question, a role allowed to read the doc, expected doc_id). s[2] is the doc_id.
@@ -93,14 +115,32 @@ st.selectbox(
     on_change=use_scenario,
 )
 
-question = st.text_input("Ask the enterprise knowledge base:", key="question")
+# max_chars matches the API limit: every question is embedded and sent to a paid model.
+question = st.text_input("Ask the enterprise knowledge base:", key="question", max_chars=MAX_QUESTION_CHARS)
 
 # Runs on EVERY re-run while the box is non-empty, so changing the role re-asks the same question
 # as the new role (handy for seeing RBAC change the outcome), and each re-run writes a new audit
 # record and, in live mode, makes new paid LLM calls.
 if question:
-    with st.spinner(f"Running 4-step workflow as `{selected_role}`..."):
-        record = run_enterprise_workflow(question=question, user_role=selected_role)
+    try:
+        with st.spinner(f"Running 4-step workflow as `{selected_role}`..."):
+            record = run_enterprise_workflow(question=question, user_role=selected_role)
+    except Exception as exc:
+        # Show a readable message instead of a raw traceback; the full traceback goes to the terminal.
+        logger.exception("Workflow failed")
+        if os.getenv("SKIP_INDEXING") == "1":
+            hint = "Mock mode should not need credentials, so this looks like a bug. Check the terminal log."
+        else:
+            hint = (
+                "Check that the provider's API key / AWS credentials are set (in `.env` or the shell) "
+                "and that its packages are installed in the Python running Streamlit. "
+                "To try the app with no keys, start it with `SKIP_INDEXING=1`."
+            )
+        # The exception MESSAGE can carry provider internals (ARNs, account ids, request details), so
+        # it is shown only when APP_DEBUG=1. The type and the full traceback (server log) always help.
+        detail = f": {exc}" if os.getenv("APP_DEBUG") == "1" else " (set APP_DEBUG=1 to show the message)"
+        st.error(f"The workflow failed: **{type(exc).__name__}**{detail}\n\n{hint}")
+        st.stop()
 
     # Status explains the outcome: answered / blocked_injection / insufficient_context. NOTE that
     # insufficient_context is ALSO what an RBAC denial looks like: the ANSWER never says "a

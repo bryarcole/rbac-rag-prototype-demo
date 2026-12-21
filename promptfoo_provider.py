@@ -11,7 +11,9 @@ def call_api(prompt: str, options: dict, context: dict) -> dict:
         index_seed_documents()
 
     config = options.get("config", {})
-    model_id = config.get("model_id", "us.amazon.nova-2-lite-v1:0")
+    # None means "use the provider's configured model". Passing a Bedrock id to a Gemini/OpenAI
+    # provider would fail, so there is deliberately no default id here.
+    model_id = config.get("model_id")
     vars_dict = context.get("vars", {})
     user_role = vars_dict.get("role", "employee")
 
