@@ -224,13 +224,17 @@ def save_embedding_cache(provider_name: str, model: str, docs: List[Document]) -
     """Write the embeddings already attached to docs so later startups can skip the API calls."""
     EMBEDDINGS_DIR.mkdir(exist_ok=True)
     path = embedding_cache_path(provider_name)
+    # Write to a temp file, then rename: a kill mid-write must not leave a corrupt .npz that crashes
+    # the next startup (np.load would raise BadZipFile).
+    tmp = path.with_name(path.stem + ".tmp.npz")
     np.savez_compressed(
-        path,
+        tmp,
         model=model,
         ids=np.array([d.doc_id for d in docs]),
         hashes=np.array([_text_hash(_doc_text(d)) for d in docs]),
         vectors=np.array([d.embedding for d in docs], dtype=np.float32),
     )
+    os.replace(tmp, path)
     return path
 
 

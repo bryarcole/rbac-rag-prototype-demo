@@ -1,13 +1,14 @@
 import os
 
-# Pin mock mode BEFORE rag_app is imported: importing it builds the LLM provider otherwise, and these
-# tests must never depend on (or spend) real credentials.
-os.environ["SKIP_INDEXING"] = "1"
+import pytest
+from fastapi.testclient import TestClient
+from rag_app import app
+from rag_core import MAX_QUESTION_CHARS
 
-import pytest  # noqa: E402
-from fastapi.testclient import TestClient  # noqa: E402
-from rag_app import app  # noqa: E402
-from rag_core import MAX_QUESTION_CHARS  # noqa: E402
+# NOTE: do NOT set SKIP_INDEXING at import time here. CI runs this file in the same pytest process as
+# tests/test_deepeval.py, which must score LIVE answers; a module-level pin would silently switch that
+# whole run to mock mode. Mock mode comes from the environment (CI's offline job sets it). These tests
+# are written to hold in either mode.
 
 
 def test_health_endpoint():
@@ -75,7 +76,8 @@ def test_debug_endpoint_is_not_exposed():
 
 def test_health_reports_real_mode():
     with TestClient(app) as client:
-        assert client.get("/health").json()["mode"] == "mock"
+        expected = "mock" if os.getenv("SKIP_INDEXING") == "1" else "live"
+        assert client.get("/health").json()["mode"] == expected
 
 
 def test_missing_role_header_is_rejected():

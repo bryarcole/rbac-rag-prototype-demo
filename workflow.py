@@ -10,6 +10,7 @@ Every path through run_enterprise_workflow() ends in exactly one audit record wi
 statuses: "answered", "blocked_injection", or "insufficient_context".
 """
 import json
+import logging
 import os
 import time
 from datetime import datetime, timezone
@@ -17,6 +18,9 @@ from typing import List, Literal, Optional
 from pydantic import BaseModel
 
 from rag_core import MAX_QUESTION_CHARS, _get_llm, generate_grounded_answer_with_usage, search_authorized_docs
+
+
+logger = logging.getLogger("rbac-rag")
 
 
 class TriageResult(BaseModel):
@@ -94,6 +98,7 @@ def triage_query(question: str, model_id: Optional[str] = None) -> TriageResult:
     try:
         return TriageResult(**json.loads(raw))
     except Exception:
+        logger.warning("Triage reply could not be parsed; failing open to knowledge_query", exc_info=True)
         # SECURITY DESIGN CHOICE: if the classifier's reply cannot be parsed, we assume the
         # question is legitimate ("FAIL OPEN") and let it through. This is safe HERE only because
         # the next step still enforces RBAC, so even a missed injection cannot read documents the

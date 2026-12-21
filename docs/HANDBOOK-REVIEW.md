@@ -88,8 +88,9 @@ product decision.
 - **Why:** `test_engineer_blocked_from_hr_salaries` only asserted that a string was absent, so an
   empty answer or a crash would also pass. It now asserts `insufficient_context`, no citations, and
   that `hr` can read the same document, so the block is shown to be RBAC and not a broken search.
-  The file also pins `SKIP_INDEXING=1` before importing `rag_app`, so it can never use real
-  credentials when run on its own.
+  The tests hold in both mock and live mode. (An earlier draft pinned `SKIP_INDEXING=1` at import
+  time; that was removed because CI runs this file in the same process as the DeepEval gate, and the
+  pin silently turned the gate into a mock-mode run. See the follow-up review below.)
 - **Regression check (§7.4 step 6):** I ran the new tests against the old `rag_app.py`; 4 failed, 6
   passed. They pass on the new code.
 
@@ -152,3 +153,30 @@ product decision.
 2. Decide the authentication approach; it is the largest remaining gap.
 3. Add rate limiting and OIDC for CI when the AWS side is ready.
 4. Move audit records to a managed, encrypted store.
+
+## Follow-up review (second pass)
+
+A second review of the whole repository found these. Fixed in this PR:
+
+- **Regression I introduced:** the module-level `SKIP_INDEXING=1` pin in `tests/test_rbac_unit.py`
+  leaked into the shared pytest process, so the CI DeepEval job would have scored canned mock answers
+  against its live-quality thresholds (§7.1.2, a gate that cannot fail). Removed; the tests now work in
+  either mode.
+- `build_embeddings.py` claimed an interrupted run resumes but saved only at the very end, and the
+  `.npz` write was not atomic (a kill mid-write left a file that crashed startup). It now saves partial
+  progress on interruption and writes via a temp file and rename. New test covers this.
+- The triage fail-open path swallowed its exception with no log line (§2.3). It now logs a warning.
+- `static/index.html` showed `[object Object]` for 422 validation errors; it now shows the messages.
+- Dockerfile `HEALTHCHECK` start period raised from 10s to 120s: with no committed embeddings for the
+  chosen provider, startup embeds every document before accepting connections.
+
+Open (not fixed here):
+
+| Item | Notes |
+|---|---|
+| `model_id` is accepted and passed through `workflow`, `rag_core` and `promptfoo_provider` but never used | The Promptfoo "A/B" of two models runs the same model twice, so the comparison is meaningless. Needs a provider-level model override. |
+| Only `embeddings/gemini.npz` is committed, but the default provider is `bedrock` | A default deploy makes 252 paid embedding calls at startup. Commit a cache for the default provider or change the default. |
+| Provider replies parsed without guards (`response.text`, `content[0]["text"]`, `message.content`) | A blocked, empty or reasoning-block reply raises (HTTP 500 on `/query`) and no audit record is written. |
+| Each query rebuilds a NumPy array per document from Python lists | Tens of ms of avoidable latency; store a float32 matrix at index time. |
+| Raw exception text shown in the Streamlit error box | Useful for local debugging; provider errors can include ARNs or account IDs, so gate it behind a debug flag before any shared deployment. |
+| `audit_logs.jsonl` is cwd-relative, unencrypted, unrotated, and holds the question and retrieved confidential text | Already listed above; also fails with `PermissionError` if the Streamlit workflow ever runs in the non-root image. |

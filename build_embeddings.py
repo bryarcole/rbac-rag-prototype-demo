@@ -25,5 +25,14 @@ model = _get_llm().embed_model_name
 print(f"Embedding {len(SEED_DOCUMENTS)} documents with {provider} / {model} ...")
 # index_documents reuses any vector already in the cache whose text is unchanged, so rerunning this
 # after an interruption or a small edit only pays for what is missing or changed.
-docs = index_documents(list(SEED_DOCUMENTS))
+docs = list(SEED_DOCUMENTS)
+try:
+    index_documents(docs)
+except BaseException:
+    # Interrupted (rate limit, Ctrl-C, network): keep what was embedded so the rerun resumes instead
+    # of paying for every document again.
+    done = [d for d in docs if d.embedding is not None]
+    if done:
+        print(f"Interrupted: saved {len(done)}/{len(docs)} embeddings to {save_embedding_cache(provider, model, done)}")
+    raise
 print(f"Wrote {save_embedding_cache(provider, model, docs)}")

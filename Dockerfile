@@ -37,8 +37,10 @@ USER appuser
 
 EXPOSE 8080
 
-# Lets Docker / ECS mark the container unhealthy. /health is cheap and makes no model call.
-HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
+# Lets Docker / ECS mark the container unhealthy. /health is cheap and makes no model call. The long
+# start period covers first-boot indexing: without a committed embeddings/<provider>.npz for the chosen
+# provider, startup embeds every document before uvicorn accepts connections.
+HEALTHCHECK --interval=30s --timeout=3s --start-period=120s --retries=3 \
     CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=2).status == 200 else 1)"
 
 CMD ["uvicorn", "rag_app:app", "--host", "0.0.0.0", "--port", "8080"]
