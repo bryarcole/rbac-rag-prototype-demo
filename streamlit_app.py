@@ -136,7 +136,10 @@ if question:
                 "and that its packages are installed in the Python running Streamlit. "
                 "To try the app with no keys, start it with `SKIP_INDEXING=1`."
             )
-        st.error(f"The workflow failed: **{type(exc).__name__}**: {exc}\n\n{hint}")
+        # The exception MESSAGE can carry provider internals (ARNs, account ids, request details), so
+        # it is shown only when APP_DEBUG=1. The type and the full traceback (server log) always help.
+        detail = f": {exc}" if os.getenv("APP_DEBUG") == "1" else " (set APP_DEBUG=1 to show the message)"
+        st.error(f"The workflow failed: **{type(exc).__name__}**{detail}\n\n{hint}")
         st.stop()
 
     # Status explains the outcome: answered / blocked_injection / insufficient_context. NOTE that

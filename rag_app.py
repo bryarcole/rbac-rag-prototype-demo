@@ -22,7 +22,7 @@ from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
-from llm_provider import get_provider
+from llm_provider import ProviderResponseError, get_provider
 from documents import Document, SEED_DOCUMENTS, SAMPLE_QUESTIONS
 from rag_core import (
     MAX_QUESTION_CHARS,
@@ -251,7 +251,12 @@ def query_knowledge_base(
         )
 
     # STEP 4: documents were found, so ask the LLM to write a grounded answer from them.
-    answer, in_tok, out_tok, cost_usd = generate_grounded_answer_with_usage(req.question, matches)
+    try:
+        answer, in_tok, out_tok, cost_usd = generate_grounded_answer_with_usage(req.question, matches)
+    except ProviderResponseError:
+        # The upstream model replied with nothing usable: report a gateway-style error instead of a 500.
+        logger.warning("AUDIT | role=%s | result=NO_MODEL_OUTPUT", role, exc_info=True)
+        raise HTTPException(status_code=502, detail="The language model returned no usable answer. Try again.")
     latency_ms = int((time.perf_counter() - start) * 1000)
 
     # Citations tell the user (and the eval tests) exactly which documents the answer came from.

@@ -157,6 +157,7 @@ def generate_grounded_answer_with_usage(
         question=question,
         context=context_str,
         system_prompt=system_prompt,
+        model_id=model_id,
     )
     return answer, input_tokens, output_tokens, cost_usd
 
@@ -254,7 +255,16 @@ def index_documents(docs: List[Document]) -> List[Document]:
             reused += 1
         else:
             doc.embedding = get_embedding(text)  # cache miss: one paid API call
-    logger.info("Indexed %d documents (%d from precomputed cache, %d embedded)", len(docs), reused, len(docs) - reused)
+    embedded = len(docs) - reused
+    if embedded and os.getenv("SKIP_INDEXING") != "1":
+        # Each of these was a paid, sequential API call made during startup. Surface it: a deploy whose
+        # provider has no committed embeddings/<provider>.npz is slow and costs money on EVERY boot.
+        logger.warning(
+            "%d of %d documents had no usable precomputed embedding and were embedded via the API. "
+            "Run build_embeddings.py for this provider and commit embeddings/%s.npz.",
+            embedded, len(docs), os.getenv("LLM_PROVIDER", "bedrock").lower(),
+        )
+    logger.info("Indexed %d documents (%d from precomputed cache, %d embedded)", len(docs), reused, embedded)
     return docs
 
 
@@ -323,6 +333,23 @@ def _keyword_search(query: str, pool: List[Document], top_k: int) -> List[tuple[
     return scored[:top_k]
 
 
+# Embedding matrix cache. Converting every document's Python-list embedding to a NumPy array on every
+# query is avoidable work (252 docs x thousands of floats). Build one float32 matrix per vector store
+# and rebuild only if the store's documents or their embeddings change.
+_matrix_cache: dict = {"key": None, "matrix": None, "rows": {}}
+
+
+def _embedding_matrix() -> Tuple[np.ndarray, Dict[str, int]]:
+    # Content-based key (doc ids + identity of each embedding list): an id()-only key could match a
+    # different store that reuses a freed list's address and serve stale vectors.
+    key = tuple((doc.doc_id, id(doc.embedding)) for doc in _vector_store)
+    if _matrix_cache["key"] != key:
+        _matrix_cache["matrix"] = np.array([doc.embedding for doc in _vector_store], dtype=np.float32)
+        _matrix_cache["rows"] = {doc.doc_id: i for i, doc in enumerate(_vector_store)}
+        _matrix_cache["key"] = key
+    return _matrix_cache["matrix"], _matrix_cache["rows"]
+
+
 def search_authorized_docs(query: str, user_role: str, top_k: int) -> List[tuple[Document, float]]:
     """
     Filter by `user_role` BEFORE computing vector similarity.
@@ -371,17 +398,17 @@ def search_authorized_docs(query: str, user_role: str, top_k: int) -> List[tuple
 
     # Live mode: embed the QUESTION (one embedding API call per query) and compare it with each
     # authorized document's stored vector.
-    query_vec = np.array(get_embedding(query))
+    query_vec = np.array(get_embedding(query), dtype=np.float32)
 
-    scored_docs = []
-    for doc in authorized_pool:
-        doc_vec = np.array(doc.embedding)
-        # Dot product. Because the embeddings are normalized to length 1 (see Titan's
-        # "normalize": True in llm_provider.py), dot product == cosine similarity: 1.0 means
-        # "same meaning", near 0 means "unrelated".
-        score = float(np.dot(query_vec, doc_vec))
-        if score >= SIMILARITY_THRESHOLD:
-            scored_docs.append((doc, score))
+    # One matrix-vector product scores every authorized document at once. RBAC already happened above:
+    # only the rows of authorized documents are selected, so restricted vectors are never scored.
+    # Dot product. Because the embeddings are normalized to length 1 (see Titan's "normalize": True in
+    # llm_provider.py), dot product == cosine similarity: 1.0 means "same meaning", near 0 "unrelated".
+    matrix, rows = _embedding_matrix()
+    scores = matrix[[rows[doc.doc_id] for doc in authorized_pool]] @ query_vec
+    scored_docs = [
+        (doc, float(score)) for doc, score in zip(authorized_pool, scores) if score >= SIMILARITY_THRESHOLD
+    ]
 
     # Best matches first, then keep only the top_k (default 3) so the prompt stays small and cheap.
     scored_docs.sort(key=lambda pair: pair[1], reverse=True)

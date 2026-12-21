@@ -170,13 +170,16 @@ A second review of the whole repository found these. Fixed in this PR:
 - Dockerfile `HEALTHCHECK` start period raised from 10s to 120s: with no committed embeddings for the
   chosen provider, startup embeds every document before accepting connections.
 
-Open (not fixed here):
+Closed in a follow-up commit (see "Closed since the second pass" below); the table that was here
+listed them as open.
 
-| Item | Notes |
+## Closed since the second pass
+
+| Item | Resolution |
 |---|---|
-| `model_id` is accepted and passed through `workflow`, `rag_core` and `promptfoo_provider` but never used | The Promptfoo "A/B" of two models runs the same model twice, so the comparison is meaningless. Needs a provider-level model override. |
-| Only `embeddings/gemini.npz` is committed, but the default provider is `bedrock` | A default deploy makes 252 paid embedding calls at startup. Commit a cache for the default provider or change the default. |
-| Provider replies parsed without guards (`response.text`, `content[0]["text"]`, `message.content`) | A blocked, empty or reasoning-block reply raises (HTTP 500 on `/query`) and no audit record is written. |
-| Each query rebuilds a NumPy array per document from Python lists | Tens of ms of avoidable latency; store a float32 matrix at index time. |
-| Raw exception text shown in the Streamlit error box | Useful for local debugging; provider errors can include ARNs or account IDs, so gate it behind a debug flag before any shared deployment. |
-| `audit_logs.jsonl` is cwd-relative, unencrypted, unrotated, and holds the question and retrieved confidential text | Already listed above; also fails with `PermissionError` if the Streamlit workflow ever runs in the non-root image. |
+| `model_id` ignored, so the Promptfoo "A/B" ran one model twice | `generate_answer(..., model_id=)` on all three providers overrides the chat model per call; `workflow` and `rag_core` pass it through; `promptfoo_provider` no longer forces a Bedrock default id. Tests check the Bedrock `modelId` and Gemini model actually used. |
+| Only `embeddings/gemini.npz` committed; other providers embed everything at startup | Cannot be fully closed in code: a Bedrock/OpenAI cache needs a live key to build. Startup now logs a warning with the exact fix, and the README says so. Run `build_embeddings.py` for your provider and commit the file. |
+| Unguarded provider replies (`response.text`, `content[0]["text"]`, `message.content`) | New `ProviderResponseError`. Bedrock scans content blocks for the first text block (reasoning blocks no longer break it); Gemini safety blocks and OpenAI `None` content raise it. The workflow records an `insufficient_context` audit entry; `/query` returns 502; triage fails open with a log line. |
+| Per-query NumPy conversion of every document embedding | One cached float32 matrix; one matrix-vector product over the authorized rows only (RBAC still happens first). The cache key is content-based so a replaced store cannot serve stale vectors. Tests check ranking, role filtering, thresholds and cache refresh. |
+| Raw exception text in the Streamlit error box | Hidden unless `APP_DEBUG=1`; the exception type is always shown. |
+| Audit log: relative path, unrotated, world-readable, full document bodies copied | `AUDIT_LOG_PATH`, rotation at `AUDIT_LOG_MAX_BYTES`, created mode 0600, and `retrieved_contexts` omitted from the file unless `AUDIT_LOG_CONTEXTS=1`. **Still open:** the question and the answer are logged, so the file stays sensitive, and shipping it to an encrypted managed store (CloudWatch/S3 with KMS) remains a deployment decision. |

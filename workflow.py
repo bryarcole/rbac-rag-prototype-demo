@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from typing import List, Literal, Optional
 from pydantic import BaseModel
 
+from llm_provider import ProviderResponseError
 from rag_core import MAX_QUESTION_CHARS, _get_llm, generate_grounded_answer_with_usage, search_authorized_docs
 
 
@@ -84,11 +85,18 @@ def triage_query(question: str, model_id: Optional[str] = None) -> TriageResult:
         "Respond ONLY with valid JSON: {\"intent\": \"...\", \"reasoning\": \"...\"}"
     )
 
-    answer, _, _, _ = llm.generate_answer(
-        question=question,
-        context="",
-        system_prompt=system_prompt,
-    )
+    try:
+        answer, _, _, _ = llm.generate_answer(
+            question=question,
+            context="",
+            system_prompt=system_prompt,
+            model_id=model_id,
+        )
+    except ProviderResponseError:
+        # No usable classifier reply (e.g. a safety block): same fail-open design as a parse error
+        # below, but logged so it is visible.
+        logger.warning("Triage got no usable reply; failing open to knowledge_query", exc_info=True)
+        return TriageResult(intent="knowledge_query", reasoning="Fallback on empty triage reply")
 
     # Models sometimes wrap JSON in a markdown fence (```json ... ```). Strip it before parsing.
     raw = answer.strip()
@@ -149,9 +157,20 @@ def run_enterprise_workflow(
         return record
 
     # STEP 3 - GENERATE a grounded, cited answer from only the retrieved documents.
-    answer, in_tok, out_tok, cost_usd = generate_grounded_answer_with_usage(
-        question, matches, model_id=model_id
-    )
+    try:
+        answer, in_tok, out_tok, cost_usd = generate_grounded_answer_with_usage(
+            question, matches, model_id=model_id
+        )
+    except ProviderResponseError:
+        # The model returned nothing usable (blocked, empty). Still write the audit record so the
+        # request is accounted for, and do not claim an answer or cite documents.
+        logger.warning("Model returned no usable answer", exc_info=True)
+        record = _build_record(
+            user_role, question, triage.intent, "insufficient_context", [], [],
+            "I could not generate a response to that question.", start, 0, 0, 0.0
+        )
+        _write_audit_log(record)
+        return record
     cited_ids = [doc.doc_id for doc, _ in matches]
     contexts = [doc.content for doc, _ in matches]
 
@@ -186,7 +205,19 @@ def _build_record(
     )
 
 
-def _write_audit_log(record: WorkflowAuditRecord, path: str = "audit_logs.jsonl"):
+def _write_audit_log(record: WorkflowAuditRecord, path: Optional[str] = None):
+    # Where, what and how big are all configurable, with safer-than-before defaults:
+    #   AUDIT_LOG_PATH       file to append to (default audit_logs.jsonl in the working directory)
+    #   AUDIT_LOG_CONTEXTS   "1" to also store the full text of every retrieved document. Default "0":
+    #                        the record keeps cited_doc_ids, so a decision is still reconstructable,
+    #                        but a second copy of each document body is not written to disk. NOTE the
+    #                        `answer` field (what the authorized user was shown) and the question are
+    #                        still logged, so the file remains sensitive: protect and retain it.
+    #   AUDIT_LOG_MAX_BYTES  rotate to <path>.1 when the file reaches this size (default 10 MB)
+    path = path or os.getenv("AUDIT_LOG_PATH", "audit_logs.jsonl")
+    max_bytes = int(os.getenv("AUDIT_LOG_MAX_BYTES", str(10 * 1024 * 1024)))
+    if os.getenv("AUDIT_LOG_CONTEXTS", "0") != "1":
+        record = record.model_copy(update={"retrieved_contexts": []})
     # JSON Lines: one JSON object per line, appended. Easy to grep, stream, and load into tools.
     #
     # +- AWS EXAM [CLF-C02 / DVA-C02] -----------------------------------------------------------
@@ -202,5 +233,9 @@ def _write_audit_log(record: WorkflowAuditRecord, path: str = "audit_logs.jsonl"
     # |    The audit log is itself sensitive data, so encrypt it and restrict who can read it
     # |    (least privilege).
     # +-------------------------------------------------------------------------------------------
-    with open(path, "a", encoding="utf-8") as f:
+    if os.path.exists(path) and os.path.getsize(path) >= max_bytes:
+        os.replace(path, path + ".1")   # keeps one previous generation; replaces an older .1
+    # Created owner-read/write only (0600) so other local users cannot read the log.
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as f:
         f.write(record.model_dump_json() + "\n")

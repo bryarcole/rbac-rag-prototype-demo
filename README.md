@@ -173,6 +173,22 @@ If a document has no cached vector, or the cache was built with a different mode
 
 For Streamlit Community Cloud, set the secrets `LLM_PROVIDER = "gemini"` and `GOOGLE_API_KEY`, and remove `SKIP_INDEXING`.
 
+### Runtime settings
+
+| Variable | Default | Effect |
+| :--- | :--- | :--- |
+| `SKIP_INDEXING` | unset | `1` runs mock mode. Unset means live mode, and startup **fails** if the provider cannot be created. |
+| `LLM_TIMEOUT_SECONDS` | `30` | Per-call timeout for Bedrock, Gemini and OpenAI requests. |
+| `MAX_QUESTION_CHARS` | `1000` | Longest accepted question (API returns 422; Streamlit limits the box). |
+| `AUDIT_LOG_PATH` | `audit_logs.jsonl` | Where audit records are appended (created owner-only, mode 0600). |
+| `AUDIT_LOG_CONTEXTS` | `0` | `1` also writes the full text of each retrieved document to the log. The question and the answer are always logged, so protect the file. |
+| `AUDIT_LOG_MAX_BYTES` | `10485760` | Rotate to `<path>.1` at this size. |
+| `APP_DEBUG` | unset | `1` shows raw exception messages in the Streamlit error box. Off by default because provider errors can include account details. |
+
+`embeddings/gemini.npz` is the only committed cache. With any other provider (including the default, `bedrock`) every document is embedded at startup, which is slow and paid, and a warning says so. Run `build_embeddings.py` for that provider and commit the file.
+
+The Promptfoo A/B comparison in `promptfooconfig.yaml` sets `model_id` per provider entry; it is passed to the provider and overrides its chat model for that run (Bedrock model ids only apply when `LLM_PROVIDER=bedrock`).
+
 ### Deploy the mock demo to Streamlit Community Cloud
 
 1. Push this repo to GitHub and create a new app with `streamlit_app.py` as the main file.
